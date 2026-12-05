@@ -1,3 +1,10 @@
+## [1.4.2](https://github.com/tamnguyenvan/screenarc/compare/v1.4.1...v1.4.2) (2026-12-05)
+
+
+### Bug Fixes
+
+* **windows:** resolve mouse tracking dependency packaging and add polling fallback (fixes [#160](https://github.com/tamnguyenvan/screenarc/issues/160)) ([42982de](https://github.com/tamnguyenvan/screenarc/commit/42982de546e2bd5993001698895e411bc7d3bdc9))
+
 ## [1.4.1](https://github.com/tamnguyenvan/screenarc/compare/v1.4.0...v1.4.1) (2026-07-22)
 
 
