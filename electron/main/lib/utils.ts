@@ -4,6 +4,7 @@ import log from 'electron-log/main'
 import { app } from 'electron'
 import path from 'node:path'
 import fs from 'node:fs/promises'
+import { accessSync, constants } from 'node:fs'
 import { ResolutionKey, RESOLUTIONS } from './constants'
 
 export function getBinaryPath(name: string): string {
@@ -34,8 +35,14 @@ export function getFFmpegPath(): string {
     return getBinaryPath(`${name}.exe`)
   }
 
-  // Default for Linux
-  return getBinaryPath(name)
+  const bundled = getBinaryPath(name)
+  try {
+    accessSync(bundled, constants.X_OK)
+    return bundled
+  } catch {
+    log.info('[FFmpeg] Bundled Linux binary unavailable. Using FFmpeg from PATH.')
+    return name
+  }
 }
 
 export async function ensureDirectoryExists(dirPath: string) {
@@ -66,3 +73,6 @@ export function calculateExportDimensions(
   const finalWidth = width % 2 === 0 ? width : width + 1
   return { width: finalWidth, height: baseHeight }
 }
+
+export const isWaylandSession = () =>
+  process.platform === 'linux' && (process.env.XDG_SESSION_TYPE === 'wayland' || Boolean(process.env.WAYLAND_DISPLAY))

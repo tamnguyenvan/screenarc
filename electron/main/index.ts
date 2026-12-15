@@ -1,6 +1,18 @@
+import { isWaylandSession } from './lib/utils'
 // Entry point of the Electron application.
 
-import { app, BrowserWindow, protocol, ProtocolRequest, ProtocolResponse, Menu, screen, dialog, desktopCapturer } from 'electron'
+import {
+  app,
+  BrowserWindow,
+  protocol,
+  ProtocolRequest,
+  ProtocolResponse,
+  Menu,
+  screen,
+  dialog,
+  desktopCapturer,
+  session,
+} from 'electron'
 import { initMain as initAudioLoopback } from 'electron-audio-loopback'
 import log from 'electron-log/main'
 import path from 'node:path'
@@ -22,6 +34,11 @@ setupLogging()
 // See: https://github.com/alectrocute/electron-audio-loopback
 initAudioLoopback({ forceCoreAudioTap: true })
 
+if (isWaylandSession()) {
+  const features = app.commandLine.getSwitchValue('enable-features')
+  app.commandLine.appendSwitch('enable-features', [features, 'WebRTCPipeWireCapturer'].filter(Boolean).join(','))
+}
+
 // --- App Lifecycle Events ---
 app.on('window-all-closed', () => {
   log.info('[App] All windows closed. Quitting.')
@@ -38,6 +55,19 @@ app.on('activate', () => {
 
 app.whenReady().then(async () => {
   log.info('[App] Ready. Initializing...')
+
+  if (isWaylandSession()) {
+    session.defaultSession.setDisplayMediaRequestHandler(async (request, callback) => {
+      if (request.frame !== appState.recorderWin?.webContents.mainFrame) return callback({})
+      try {
+        const [video] = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } })
+        callback(video ? { video } : {})
+      } catch (error) {
+        log.warn('[Recording] Wayland screen selection failed:', error)
+        callback({})
+      }
+    })
+  }
 
   // Set Dock Menu on macOS
   if (process.platform === 'darwin') {

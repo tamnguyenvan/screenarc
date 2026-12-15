@@ -1,3 +1,4 @@
+import { isWaylandSession } from '../lib/utils'
 import { ipcMain } from 'electron'
 import * as appHandlers from './handlers/app'
 import * as desktopHandlers from './handlers/desktop'
@@ -11,6 +12,7 @@ export function registerIpcHandlers() {
   // App & Window
   ipcMain.handle('app:getPath', appHandlers.handleGetPath)
   ipcMain.handle('app:getVersion', appHandlers.handleGetVersion)
+  ipcMain.handle('app:is-wayland', isWaylandSession)
   ipcMain.handle('app:getPlatform', appHandlers.handleGetPlatform)
   ipcMain.on('window:minimize', appHandlers.minimizeWindow)
   ipcMain.on('window:maximize', appHandlers.maximizeWindow)

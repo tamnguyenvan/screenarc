@@ -127,21 +127,12 @@ export const prepareCursorBitmaps = async (
   return bitmapMap
 }
 
-/**
- * Maps a timestamp from the exported video timeline to the corresponding timestamp in the source video.
- * This is crucial for seek-driven rendering, as it accounts for cut regions and speed modifications.
- * @param exportTime The time in seconds in the final exported video.
- * @param duration The total duration of the source video.
- * @param cutRegions A record of regions to be removed from the video.
- * @param speedRegions A record of regions where playback speed is altered.
- * @returns The corresponding time in seconds in the source video.
- */
-export const mapExportTimeToSourceTime = (
-  exportTime: number,
+// Build once per export so duration and frame mapping use the same surviving segments.
+export const buildExportTimeline = (
   duration: number,
   cutRegions: Record<string, CutRegion>,
   speedRegions: Record<string, SpeedRegion>,
-): number => {
+) => {
   const allCuts = Object.values(cutRegions)
   const allSpeeds = Object.values(speedRegions)
 
@@ -160,7 +151,7 @@ export const mapExportTimeToSourceTime = (
     .filter((t) => t >= 0 && t <= duration)
 
   let accumulatedExportTime = 0
-  let sourceTime = 0
+  const segments: { start: number; end: number; source: number; speed: number }[] = []
 
   for (let i = 0; i < sortedEvents.length - 1; i++) {
     const segmentStart = sortedEvents[i]
@@ -171,7 +162,6 @@ export const mapExportTimeToSourceTime = (
     // Check if this segment is inside a cut region
     const isCut = allCuts.some((r) => midpoint >= r.startTime && midpoint < r.startTime + r.duration)
     if (isCut) {
-      sourceTime = segmentEnd // Skip this segment
       continue
     }
 
@@ -182,17 +172,23 @@ export const mapExportTimeToSourceTime = (
     const segmentExportDuration = segmentSourceDuration / speed
     const endOfSegmentExportTime = accumulatedExportTime + segmentExportDuration
 
-    if (exportTime <= endOfSegmentExportTime) {
-      // The target time is within this segment
-      const timeIntoSegmentExport = exportTime - accumulatedExportTime
-      const timeIntoSegmentSource = timeIntoSegmentExport * speed
-      return segmentStart + timeIntoSegmentSource
-    }
-
+    segments.push({ start: accumulatedExportTime, end: endOfSegmentExportTime, source: segmentStart, speed })
     accumulatedExportTime = endOfSegmentExportTime
-    sourceTime = segmentEnd
   }
 
-  // If exportTime is beyond the calculated duration (e.g., due to floating point), clamp to the end
-  return sourceTime
+  return {
+    duration: accumulatedExportTime,
+    sourceAt(time: number) {
+      // Half-open intervals skip directly to the first frame after a cut.
+      let low = 0
+      let high = segments.length
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2)
+        if (segments[mid].end <= time) low = mid + 1
+        else high = mid
+      }
+      const segment = segments[low]
+      return segment ? segment.source + (time - segment.start) * segment.speed : duration
+    },
+  }
 }
