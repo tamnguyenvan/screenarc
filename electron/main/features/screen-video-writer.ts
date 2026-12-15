@@ -122,8 +122,10 @@ export class ScreenVideoWriter {
 
     this.ended = true
     try {
+      // A cancelled stream may still be opening the file when destroy() returns.
+      const closed = finished(stream)
       stream.destroy()
-      await this.queue.catch(() => {})
+      await Promise.allSettled([closed, this.queue])
     } finally {
       this.reset()
     }

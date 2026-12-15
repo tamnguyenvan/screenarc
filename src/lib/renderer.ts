@@ -158,27 +158,36 @@ const drawBackground = async (
   }
 }
 
+// Owned by one export with fixed dimensions, styles and assets.
+export interface ExportLayerCache {
+  background?: ImageData
+  shadow?: ImageData
+  shadowTransform?: string
+  repeated?: boolean
+  base?: ImageData
+  baseTransform?: string
+  timestamp?: number
+}
+
 /**
  * Main rendering function with enhanced visuals
  */
 export const drawScene = async (
   ctx: CanvasRenderingContext2D,
   state: RenderableState,
-  videoElement: HTMLVideoElement,
-  webcamVideoElement: HTMLVideoElement | null,
+  videoElement: HTMLVideoElement | VideoFrame,
+  webcamVideoElement: HTMLVideoElement | VideoFrame | null,
   currentTime: number,
   outputWidth: number,
   outputHeight: number,
   preloadedBgImage: HTMLImageElement | null,
+  cache?: ExportLayerCache,
 ): Promise<void> => {
   if (!state.videoDimensions.width || !state.videoDimensions.height) return
 
   // Enable high-quality rendering
   ctx.imageSmoothingEnabled = true
   ctx.imageSmoothingQuality = 'high'
-
-  // --- 1. Draw Background ---
-  await drawBackground(ctx, outputWidth, outputHeight, state.frameStyles.background, preloadedBgImage)
 
   // --- 2. Calculate Frame and Content Dimensions ---
   const { frameStyles, videoDimensions } = state
@@ -224,49 +233,90 @@ export const drawScene = async (
 
   const { shadowBlur, shadowOffsetX, shadowOffsetY, borderRadius, shadowColor, borderWidth, borderColor } = frameStyles
 
-  // Draw shadow if needed
-  if (shadowBlur > 0) {
+  // putImageData restores device pixels independently of the current zoom.
+  const transform = [scale, translateX, translateY, transformOrigin].join(',')
+  const timestamp = 'timestamp' in videoElement ? videoElement.timestamp : undefined
+  const sameSource =
+    cache && timestamp !== undefined && cache.timestamp === timestamp && cache.baseTransform === transform
+  const hasOverlays =
+    (state.isWebcamVisible && webcamVideoElement) ||
+    (state.recordingGeometry &&
+      state.metadata.length &&
+      (state.cursorStyles.clickRippleEffect || (state.cursorStyles.showCursor && state.cursorBitmapsToRender.size)))
+  if (cache) {
+    cache.repeated = Boolean(sameSource && !hasOverlays)
+    if (cache.repeated) {
+      ctx.restore()
+      return
+    }
+    cache.timestamp = timestamp
+    cache.baseTransform = transform
+  }
+  if (sameSource && cache.base) {
+    ctx.putImageData(cache.base, 0, 0)
+  } else {
+    const reuseShadow = cache?.shadow && cache.shadowTransform === transform
+    if (reuseShadow && cache.shadow) {
+      ctx.putImageData(cache.shadow, 0, 0)
+    } else if (cache?.background) {
+      ctx.putImageData(cache.background, 0, 0)
+    } else {
+      ctx.save()
+      ctx.resetTransform()
+      await drawBackground(ctx, outputWidth, outputHeight, state.frameStyles.background, preloadedBgImage)
+      ctx.restore()
+      if (cache) cache.background = ctx.getImageData(0, 0, outputWidth, outputHeight)
+    }
+    // Draw shadow if needed
+    if (shadowBlur > 0 && !reuseShadow) {
+      ctx.save()
+      ctx.shadowColor = shadowColor
+      ctx.shadowBlur = shadowBlur
+      ctx.shadowOffsetX = shadowOffsetX
+      ctx.shadowOffsetY = shadowOffsetY
+      const shadowPath = new Path2D()
+      shadowPath.roundRect(0, 0, frameContentWidth, frameContentHeight, borderRadius)
+      ctx.fillStyle = 'rgba(0,0,0,1)'
+      ctx.fill(shadowPath)
+      ctx.restore()
+    }
+
+    if (cache && !reuseShadow && shadowBlur > 0 && scale === 1) {
+      cache.shadow = ctx.getImageData(0, 0, outputWidth, outputHeight)
+      cache.shadowTransform = transform
+    }
+
+    // Draw the video and border
     ctx.save()
-    ctx.shadowColor = shadowColor
-    ctx.shadowBlur = shadowBlur
-    ctx.shadowOffsetX = shadowOffsetX
-    ctx.shadowOffsetY = shadowOffsetY
-    const shadowPath = new Path2D()
-    shadowPath.roundRect(0, 0, frameContentWidth, frameContentHeight, borderRadius)
-    ctx.fillStyle = 'rgba(0,0,0,1)'
-    ctx.fill(shadowPath)
+    const path = new Path2D()
+    path.roundRect(0, 0, frameContentWidth, frameContentHeight, borderRadius)
+    ctx.clip(path)
+    ctx.drawImage(videoElement, 0, 0, frameContentWidth, frameContentHeight)
+
+    // Draw border on top of the video content
+    if (borderWidth > 0) {
+      ctx.strokeStyle = borderColor
+      ctx.lineWidth = borderWidth * 2
+      ctx.stroke(path)
+    }
     ctx.restore()
-  }
 
-  // Draw the video and border
-  ctx.save()
-  const path = new Path2D()
-  path.roundRect(0, 0, frameContentWidth, frameContentHeight, borderRadius)
-  ctx.clip(path)
-  ctx.drawImage(videoElement, 0, 0, frameContentWidth, frameContentHeight)
-
-  // Draw border on top of the video content
-  if (borderWidth > 0) {
-    ctx.strokeStyle = borderColor
-    ctx.lineWidth = borderWidth * 2
-    ctx.stroke(path)
+    // A lower-rate source can span several output frames. Always animate overlays separately.
+    if (cache && hasOverlays && timestamp !== undefined) {
+      cache.base = ctx.getImageData(0, 0, outputWidth, outputHeight)
+    }
   }
-  ctx.restore()
 
   // --- 4. Draw Click Animations ---
+  const lastEventIndex = findLastMetadataIndex(state.metadata, currentTime)
   if (state.cursorStyles.clickRippleEffect && state.recordingGeometry) {
     const { clickRippleDuration, clickRippleSize, clickRippleColor } = state.cursorStyles
     const rippleEasing = EASING_MAP.Balanced // Ripple uses a standard ease-out
 
-    const recentRippleClicks = state.metadata.filter(
-      (event) =>
-        event.type === 'click' &&
-        event.pressed &&
-        currentTime >= event.timestamp &&
-        currentTime < event.timestamp + clickRippleDuration,
-    )
-
-    for (const click of recentRippleClicks) {
+    const first = findLastMetadataIndex(state.metadata, currentTime - clickRippleDuration) + 1
+    for (let i = first; i <= lastEventIndex; i++) {
+      const click = state.metadata[i]
+      if (click.type !== 'click' || !click.pressed) continue
       const progress = (currentTime - click.timestamp) / clickRippleDuration
       const easedProgress = rippleEasing(progress)
       const currentRadius = easedProgress * clickRippleSize
@@ -278,7 +328,8 @@ export const drawScene = async (
 
       const colorResult = /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/.exec(clickRippleColor)
       if (colorResult) {
-        const [r, g, b, baseAlpha] = colorResult.slice(1).map(Number)
+        const [r, g, b] = colorResult.slice(1, 4).map(Number)
+        const baseAlpha = Number(colorResult[4] ?? 1)
         ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${baseAlpha * currentOpacity})`
       }
 
@@ -289,7 +340,6 @@ export const drawScene = async (
   }
 
   // --- 5. Draw Cursor ---
-  const lastEventIndex = findLastMetadataIndex(state.metadata, currentTime)
 
   if (state.cursorStyles.showCursor && lastEventIndex > -1 && state.recordingGeometry) {
     const event = state.metadata[lastEventIndex]
@@ -308,15 +358,15 @@ export const drawScene = async (
         let cursorScale = 1
         if (state.cursorStyles.clickScaleEffect) {
           const { clickScaleDuration, clickScaleAmount, clickScaleEasing } = state.cursorStyles
-          const mostRecentClick = state.metadata
-            .filter(
-              (e) =>
-                e.type === 'click' &&
-                e.pressed &&
-                e.timestamp <= currentTime &&
-                e.timestamp > currentTime - clickScaleDuration,
-            )
-            .pop()
+          let mostRecentClick
+          for (let i = lastEventIndex; i >= 0; i--) {
+            const item = state.metadata[i]
+            if (item.timestamp <= currentTime - clickScaleDuration) break
+            if (item.type === 'click' && item.pressed) {
+              mostRecentClick = item
+              break
+            }
+          }
 
           if (mostRecentClick) {
             const progress = (currentTime - mostRecentClick.timestamp) / clickScaleDuration
@@ -352,7 +402,11 @@ export const drawScene = async (
 
   // --- 6. Draw Webcam ---
   const { webcamPosition, webcamStyles, isWebcamVisible } = state
-  if (isWebcamVisible && webcamVideoElement && webcamVideoElement.videoWidth > 0 && state.recordingGeometry) {
+  if (isWebcamVisible && webcamVideoElement && state.recordingGeometry) {
+    const width = 'videoWidth' in webcamVideoElement ? webcamVideoElement.videoWidth : webcamVideoElement.displayWidth
+    const height =
+      'videoHeight' in webcamVideoElement ? webcamVideoElement.videoHeight : webcamVideoElement.displayHeight
+    if (!width || !height) return
     let finalWebcamScale = 1
     if (webcamStyles.scaleOnZoom) {
       const activeZoomRegion = Object.values(state.zoomRegions).find(
@@ -508,20 +562,20 @@ export const drawScene = async (
     }
 
     const webcamVideo = webcamVideoElement
-    const webcamAR = webcamVideo.videoWidth / webcamVideo.videoHeight
+    const webcamAR = width / height
     const targetAR = webcamWidth / webcamHeight
 
     let sx = 0,
       sy = 0,
-      sWidth = webcamVideo.videoWidth,
-      sHeight = webcamVideo.videoHeight
+      sWidth = width,
+      sHeight = height
 
     if (webcamAR > targetAR) {
-      sWidth = webcamVideo.videoHeight * targetAR
-      sx = (webcamVideo.videoWidth - sWidth) / 2
+      sWidth = height * targetAR
+      sx = (width - sWidth) / 2
     } else {
-      sHeight = webcamVideo.videoWidth / targetAR
-      sy = (webcamVideo.videoHeight - sHeight) / 2
+      sHeight = width / targetAR
+      sy = (height - sHeight) / 2
     }
 
     ctx.save()

@@ -1,5 +1,9 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { packFrame } from './frame-delta'
 import { contextBridge, ipcRenderer, IpcRendererEvent } from 'electron'
+
+let frameDeltas = false
+let previousPixels: Uint32Array | undefined
 
 // Define the type for the callback value
 type RecordingResult = {
@@ -32,6 +36,7 @@ type CompletePayload = {
 
 // Payload for worker render
 type RenderStartPayload = {
+  frameDeltas?: boolean
   projectState: any
   exportSettings: any
 }
@@ -202,18 +207,41 @@ export const electronAPI = {
 
   // --- Render Worker ---
   onRenderStart: (callback: (payload: RenderStartPayload) => void) => {
-    const listener = (_event: IpcRendererEvent, payload: RenderStartPayload) => callback(payload)
+    const listener = (_event: IpcRendererEvent, payload: RenderStartPayload) => {
+      frameDeltas = payload.frameDeltas === true
+      previousPixels = undefined
+      callback(payload)
+    }
     ipcRenderer.on('render:start', listener)
     return () => ipcRenderer.removeListener('render:start', listener)
   },
   rendererReady: () => {
     ipcRenderer.send('render:ready')
   },
-  sendFrameToMain: (payload: { frame: Buffer; progress: number }) => {
-    ipcRenderer.send('export:frame-data', payload)
+  exportSourceSize: (webcam: boolean): Promise<number> => ipcRenderer.invoke('export:source-size', webcam),
+  readExportSource: (webcam: boolean, start: number, end: number): Promise<Uint8Array> =>
+    ipcRenderer.invoke('export:source-read', webcam, start, end),
+  sendFrameToMain: async (progress: number, repeated = false): Promise<boolean> => {
+    if (repeated && previousPixels) {
+      const frame = { bytes: new Uint8Array(0), offsets: new Uint32Array(0) }
+      return ipcRenderer.invoke('export:frame-data', { frame, progress })
+    }
+    // Read directly in the preload world to avoid copying 32 MiB through contextBridge at 4K.
+    const canvas = document.querySelector('canvas')
+    const ctx = canvas?.getContext('2d')
+    if (!canvas || !ctx) return false
+    const image = ctx.getImageData(0, 0, canvas.width, canvas.height)
+    // An editor already open during a rebuild still expects complete frames.
+    if (!frameDeltas) {
+      return ipcRenderer.invoke('export:frame-data', { frame: new Uint8Array(image.data.buffer), progress })
+    }
+    const pixels = new Uint32Array(image.data.buffer)
+    const frame = packFrame(pixels, previousPixels)
+    previousPixels = pixels
+    return ipcRenderer.invoke('export:frame-data', { frame, progress })
   },
-  finishRender: () => {
-    ipcRenderer.send('export:render-finished')
+  finishRender: (error?: string) => {
+    ipcRenderer.send('export:render-finished', error)
   },
 
   // --- Presets & Settings ---
@@ -247,6 +275,7 @@ export const electronAPI = {
   },
   // --- END OF CHANGES ---
   getVersion: (): Promise<string> => ipcRenderer.invoke('app:getVersion'),
+  isWayland: (): Promise<boolean> => ipcRenderer.invoke('app:is-wayland'),
   getPlatform: (): Promise<NodeJS.Platform> => ipcRenderer.invoke('app:getPlatform'),
   getVideoFrame: (options: { videoPath: string; time: number }): Promise<string> =>
     ipcRenderer.invoke('video:get-frame', options),

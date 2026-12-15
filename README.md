@@ -36,7 +36,15 @@ Perfect for developers, educators, and content creators who want to produce stun
 - 🎨 **Powerful Editor**: A visual timeline to easily trim clips, customize frames, backgrounds (colors, gradients, wallpapers), shadows, and more.
 - 📏 **Instant Aspect Ratios**: Switch between 16:9 (YouTube), 9:16 (Shorts/TikTok), and 1:1 (Instagram) with a single click.
 - 💾 **Preset System**: Save your favorite styles and apply them instantly to future projects for a consistent look.
-- 📤 **High-Quality Export**: Export your masterpiece as an MP4 or GIF with resolutions up to 2K.
+- 📤 **High-Quality Export**: Export MP4 or GIF files with resolution options up to 4K UHD.
+
+### Export a 4K video at 60 FPS
+
+1. Open a recording in the editor. Select **16:9** for 3840 × 2160 output.
+2. Open **Export**, select **MP4 (Video)**, then choose **4K UHD (2160p)** and **60 FPS**.
+3. Choose an output file and start the export.
+
+The default is 1080p at 30 FPS. Other aspect ratios use the selected height and calculate the width from the project ratio. Lower-resolution footage is upscaled. At 60 FPS, slower sources can repeat frames while cursor effects and zooms animate at the output rate. Higher resolutions require more memory and processing time.
 
 ---
 
@@ -48,9 +56,11 @@ Grab the latest version for your OS from the [**Releases Page**](https://github.
 
 #### Prerequisites
 
-- **X11 Display Server Required** - ScreenArc currently doesn't support Wayland.
-  - Check your session type: `echo $XDG_SESSION_TYPE`
-  - If it shows `wayland`, switch to X11 from your login screen.
+Check your session with `echo "$XDG_SESSION_TYPE"`.
+
+- **X11** supports full-screen and area recording.
+- **Wayland** uses PipeWire and the desktop screen sharing portal. Install the portal backend for your desktop environment. Click **Record**, select a display in the system prompt, and approve sharing. Area capture is disabled on Wayland.
+- **FFmpeg** must be executable. If the bundled Linux binary is missing or lacks execute permission, ScreenArc uses `ffmpeg` from your `PATH`. Run `ffmpeg -version` to check the system installation.
 
 #### Installation Steps
 
@@ -146,7 +156,7 @@ Grab the latest version for your OS from the [**Releases Page**](https://github.
 
 ### Prerequisites
 
-- **Linux:** Ensure you are on an X11 session, not Wayland.
+- **Linux:** See the [Linux prerequisites](#prerequisites) for X11 and Wayland capture.
 - **Windows:**
   1.  Install [Build Tools for Visual Studio 2022](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the "Desktop development with C++" workload.
   2.  Install [Python 3.8](https://www.python.org/downloads/release/python-3810/) and add it to your PATH.
@@ -163,11 +173,10 @@ Grab the latest version for your OS from the [**Releases Page**](https://github.
     ```
 2.  **Install dependencies:**
     ```bash
-    rm package-lock.json
-    npm install
+    npm ci
     ```
 3.  **Set up FFmpeg:**
-    - Download the appropriate FFmpeg executable from [screenarc-assets](https://github.com/tamnguyenvan/screenarc-assets/releases/tag/v0.0.1) and place it in the `binaries/[os]` directory.
+    - Linux developers can use a system installation with libx264 support. For a bundled build, download the appropriate FFmpeg executable from [screenarc-assets](https://github.com/tamnguyenvan/screenarc-assets/releases/tag/v0.0.1) and place it in the `binaries/[os]` directory.
 
     ```bash
     # Linux

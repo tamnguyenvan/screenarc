@@ -29,6 +29,7 @@ export interface ScreenCaptureHandle {
 export interface StartScreenCaptureOptions {
   /** Selected display.id from the recorder UI. Resolved to a source id. */
   displayId?: number
+  useDesktopPortal?: boolean
   /** Capture the system-audio loopback alongside the video stream. */
   includeSystemAudio: boolean
   /** Bitrate hint forwarded to MediaRecorder for video. Default: 8 Mbps. */
@@ -66,28 +67,31 @@ export async function startScreenCapture(opts: StartScreenCaptureOptions): Promi
   try {
     await priorLock
 
-    // 1. Resolve the chosen display to a chromeMediaSourceId. If no displayId
-    //    was provided, fall back to the first screen.
-    const sources = await api.getScreenSources()
-    if (sources.length === 0) {
-      throw new Error('No screen sources available — Screen Recording permission may be denied.')
-    }
-    const targetSource =
-      (opts.displayId !== undefined && sources.find((s) => s.display_id === String(opts.displayId))) ||
-      sources[0]
+    if (opts.useDesktopPortal) {
+      videoStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false })
+    } else {
+      // 1. Resolve the chosen display to a chromeMediaSourceId. If no displayId
+      //    was provided, fall back to the first screen.
+      const sources = await api.getScreenSources()
+      if (sources.length === 0) {
+        throw new Error('No screen sources available — Screen Recording permission may be denied.')
+      }
+      const targetSource =
+        (opts.displayId !== undefined && sources.find((s) => s.display_id === String(opts.displayId))) || sources[0]
 
-    // 2. Capture screen video. The cast is required because Chromium's
-    //    legacy chromeMediaSource constraint is not in lib.dom.d.ts.
-    videoStream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {
-        mandatory: {
-          chromeMediaSource: 'desktop',
-          chromeMediaSourceId: targetSource.id,
+      // 2. Capture screen video. The cast is required because Chromium's
+      //    legacy chromeMediaSource constraint is not in lib.dom.d.ts.
+      videoStream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          mandatory: {
+            chromeMediaSource: 'desktop',
+            chromeMediaSourceId: targetSource.id,
+          },
         },
-      },
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    } as any)
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      } as any)
+    }
 
     if (!videoStream || videoStream.getVideoTracks().length === 0) {
       throw new Error('Screen capture returned no video tracks.')

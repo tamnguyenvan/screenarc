@@ -1,11 +1,12 @@
+import { decodeExportFrames } from '../lib/export-decoder'
 import log from 'electron-log/renderer'
 import { useEffect, useRef } from 'react'
 import { useEditorStore } from '../store/editorStore'
 import { EditorState, EditorActions, CursorTheme, CursorFrame, CursorImageBitmap } from '../types'
 import { ExportSettings } from '../components/editor/ExportModal'
 import { RESOLUTIONS } from '../lib/constants'
-import { drawScene } from '../lib/renderer'
-import { prepareCursorBitmaps, mapExportTimeToSourceTime } from '../lib/utils'
+import { drawScene, type ExportLayerCache } from '../lib/renderer'
+import { prepareCursorBitmaps, buildExportTimeline } from '../lib/utils'
 
 type RenderStartPayload = {
   projectState: Omit<EditorState, keyof EditorActions>
@@ -109,6 +110,7 @@ export function RendererPage() {
     log.info('[RendererPage] Component mounted. Setting up listeners.')
 
     const cleanup = window.electronAPI.onRenderStart(async ({ projectState, exportSettings }: RenderStartPayload) => {
+      const decoders: ReturnType<typeof decodeExportFrames>[] = []
       const canvas = canvasRef.current
       const video = videoRef.current
       const webcamVideo = webcamVideoRef.current
@@ -127,7 +129,7 @@ export function RendererPage() {
 
         canvas.width = outputWidth
         canvas.height = outputHeight
-        const ctx = canvas.getContext('2d', { alpha: false })
+        const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true })
         if (!ctx) throw new Error('Failed to get 2D context from canvas.')
 
         // --- 2. PREPARE STATE AND ASSETS ---
@@ -153,8 +155,8 @@ export function RendererPage() {
         // --- 3. LOAD VIDEO SOURCES ---
         const loadVideo = (videoElement: HTMLVideoElement, source: string, path: string): Promise<void> =>
           new Promise((resolve, reject) => {
-            videoElement.onloadedmetadata = () => {
-              log.info(`[RendererPage] ${source} metadata loaded.`)
+            videoElement.onloadeddata = () => {
+              log.info(`[RendererPage] ${source} first frame loaded.`)
               resolve()
             }
             videoElement.onerror = (e) => reject(new Error(`Failed to load ${source}: ${e}`))
@@ -164,90 +166,92 @@ export function RendererPage() {
           })
 
         const loadPromises: Promise<void>[] = [loadVideo(video, 'Main video', projectStateWithCursorBitmaps.videoPath!)]
-        const hasWebcam = Boolean(projectStateWithCursorBitmaps.webcamVideoPath && typeof projectStateWithCursorBitmaps.webcamVideoPath === 'string')
+        const hasWebcam = projectState.isWebcamVisible && Boolean(projectState.webcamVideoPath)
         if (hasWebcam && webcamVideo) {
           loadPromises.push(loadVideo(webcamVideo, 'Webcam video', projectStateWithCursorBitmaps.webcamVideoPath!))
         }
         await Promise.all(loadPromises)
 
         // --- 4. CALCULATE EXPORT DURATION AND FRAMES ---
-        let exportDuration = projectState.duration
-        Object.values(projectState.cutRegions).forEach((region) => (exportDuration -= region.duration))
-        Object.values(projectState.speedRegions).forEach((region) => {
-          exportDuration -= region.duration
-          exportDuration += region.duration / region.speed
-        })
-        exportDuration = Math.max(0, exportDuration)
-        const totalFrames = Math.floor(exportDuration * fps)
-        log.info(
-          `[RendererPage] Starting seek-driven rendering. Total frames: ${totalFrames}, Export duration: ${exportDuration.toFixed(2)}s`,
-        )
+        const timeline = buildExportTimeline(projectState.duration, projectState.cutRegions, projectState.speedRegions)
+        const totalFrames = Math.ceil(timeline.duration * fps - 1e-9)
+        if (!totalFrames) throw new Error('No frames remain after editing.')
 
-        // --- 5. SETUP SEEK-DRIVEN RENDER LOOP ---
-        const seekPromise = (videoElement: HTMLVideoElement) => {
-          return new Promise<void>((resolve) => {
-            const timeout = setTimeout(() => {
-              log.warn('[RendererPage] Seek operation timed out.')
-              videoElement.removeEventListener('seeked', onSeeked) // Clean up listener on timeout
-              resolve() // Resolve anyway to not block the loop
-            }, 1000) // 1 second timeout
-
-            const onSeeked = () => {
-              clearTimeout(timeout)
-              videoElement.removeEventListener('seeked', onSeeked)
-              resolve()
+        const seek = (element: HTMLVideoElement, time: number) => {
+          const target = Math.min(element.duration, time)
+          if (!element.seeking && element.readyState >= 2 && element.currentTime === target) return
+          return new Promise<void>((resolve, reject) => {
+            const done = (error?: Error) => {
+              clearTimeout(timer)
+              element.onseeked = null
+              element.onerror = null
+              if (error) reject(error)
+              else resolve()
             }
-            videoElement.addEventListener('seeked', onSeeked)
+            const timer = setTimeout(() => done(new Error('Video seek timed out at ' + target)), 10000)
+            element.onseeked = () => done()
+            element.onerror = () => done(new Error('Video decode failed at ' + target))
+            element.currentTime = target
           })
         }
 
-        for (let frame = 0; frame < totalFrames; frame++) {
-          const exportTimestamp = frame / fps
-          const sourceTimestamp = mapExportTimeToSourceTime(
-            exportTimestamp,
-            projectState.duration,
-            projectState.cutRegions,
-            projectState.speedRegions,
-          )
-
-          // Create seek promises for both videos
-          const mainSeek = seekPromise(video)
-          const webcamSeek = (hasWebcam && webcamVideo) ? seekPromise(webcamVideo) : Promise.resolve()
-
-          // Set currentTime for both videos to trigger seeking
-          video.currentTime = sourceTimestamp
-          if (hasWebcam && webcamVideo) {
-            webcamVideo.currentTime = sourceTimestamp
+        const timestamps = function* () {
+          for (let i = 0; i < totalFrames; i++) yield timeline.sourceAt(i / fps)
+        }
+        const makeReader = (element: HTMLVideoElement, webcam: boolean) => {
+          const decoder = decodeExportFrames(webcam, timestamps())
+          decoders.push(decoder)
+          let fallback = false
+          return async (time: number) => {
+            if (!fallback) {
+              try {
+                const result = await decoder.next()
+                if (result.value) return result.value
+                fallback = !!result.done
+              } catch (error) {
+                log.warn('[RendererPage] Switching to video seeking', error)
+                fallback = true
+              }
+            }
+            await seek(element, time)
+            return element
           }
-
-          // Wait for both seeks to complete
-          await Promise.all([mainSeek, webcamSeek])
-
-          // Now that videos are at the correct time, draw the scene
+        }
+        const readScreen = makeReader(video, false)
+        const readWebcam = hasWebcam && webcamVideo ? makeReader(webcamVideo, true) : null
+        // Overlap decoding and drawing with one pending encoder write.
+        const layers: ExportLayerCache = {}
+        let pendingWrite = Promise.resolve(true)
+        for (let frame = 0; frame < totalFrames; frame++) {
+          const sourceTimestamp = timeline.sourceAt(frame / fps)
+          const [screen, camera] = await Promise.all([readScreen(sourceTimestamp), readWebcam?.(sourceTimestamp)])
           await drawScene(
             ctx,
             projectStateWithCursorBitmaps,
-            video,
-            webcamVideo,
+            screen,
+            camera ?? null,
             sourceTimestamp, // Use the precise source timestamp for drawing
             outputWidth,
             outputHeight,
             bgImage,
+            layers,
           )
 
           // Send the rendered frame to the main process
-          const imageData = ctx.getImageData(0, 0, outputWidth, outputHeight)
-          const frameBuffer = Buffer.from(imageData.data.buffer)
+          if (!(await pendingWrite)) throw new Error('Encoder stopped accepting frames.')
           const progress = ((frame + 1) / totalFrames) * 100
-          window.electronAPI.sendFrameToMain({ frame: frameBuffer, progress })
+          pendingWrite = window.electronAPI.sendFrameToMain(progress, layers.repeated).catch(() => false)
         }
 
+        if (!(await pendingWrite)) throw new Error('Final frame write failed.')
         // --- 6. FINISH ---
         log.info('[RendererPage] Render loop finished. Sending "finishRender" signal.')
         window.electronAPI.finishRender()
       } catch (error) {
         log.error('[RendererPage] CRITICAL ERROR during render process:', error)
-        window.electronAPI.finishRender() // Ensure we always finish, even on error
+        window.electronAPI.finishRender(String(error))
+      } finally {
+        await Promise.allSettled(decoders.map((decoder) => decoder.return()))
       }
     })
 
@@ -264,7 +268,7 @@ export function RendererPage() {
     <div>
       <h1>Renderer Worker</h1>
       <p>This page is hidden and used for video exporting.</p>
-      <canvas ref={canvasRef}></canvas>
+      <canvas ref={canvasRef} style={{ display: 'none' }}></canvas>
       <video ref={videoRef} style={{ display: 'none' }}></video>
       <video ref={webcamVideoRef} style={{ display: 'none' }}></video>
     </div>

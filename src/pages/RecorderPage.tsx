@@ -61,7 +61,8 @@ export function RecorderPage() {
   const actionInProgressRef = useRef<ActionInProgress>('none')
 
   const supportsSystemAudio = platform === 'darwin'
-  const usesRendererScreenCapture = platform === 'darwin'
+  const [isWayland, setIsWayland] = useState(false)
+  const usesRendererScreenCapture = platform === 'darwin' || isWayland
   const isBusy = actionInProgress !== 'none'
 
   const setActionState = useCallback((next: ActionInProgress) => {
@@ -75,12 +76,14 @@ export function RecorderPage() {
   useEffect(() => {
     const initialize = async () => {
       try {
-        const [savedWebcamId, savedMicId, savedCursorScale, fetchedDisplays] = await Promise.all([
+        const [savedWebcamId, savedMicId, savedCursorScale, fetchedDisplays, wayland] = await Promise.all([
           window.electronAPI.getSetting<string>('recorder.selectedWebcamId'),
           window.electronAPI.getSetting<string>('recorder.selectedMicId'),
           window.electronAPI.getSetting<number>('recorder.cursorScale'),
           window.electronAPI.getDisplays(),
+          window.electronAPI.isWayland(),
         ])
+        setIsWayland(wayland)
         console.info('[Recorder] Loaded saved settings:', {
           savedWebcamId,
           savedMicId,
@@ -296,6 +299,7 @@ export function RecorderPage() {
         try {
           screenCaptureHandleRef.current = await startScreenCapture({
             displayId: source === 'fullscreen' ? Number(selectedDisplayId) : undefined,
+            useDesktopPortal: isWayland,
             includeSystemAudio: wantSystemAudio,
             onError: (err) => console.error('[Recorder] Screen capture failed mid-recording:', err),
           })
@@ -312,8 +316,9 @@ export function RecorderPage() {
             type: 'warning',
             title: 'Screen Recording Permission Required',
             message: 'ScreenArc could not access the screen.',
-            detail:
-              'Go to System Settings → Privacy & Security → Screen Recording, enable the toggle next to "Electron" (the dev build), then restart the app and try again.',
+            detail: isWayland
+              ? 'Select a display in the desktop screen sharing prompt and try again.'
+              : 'Go to System Settings → Privacy & Security → Screen Recording, enable the toggle next to "Electron" (the dev build), then restart the app and try again.',
             buttons: ['OK'],
           })
           return
@@ -453,8 +458,8 @@ export function RecorderPage() {
                 icon={<Marquee2 size={16} />}
                 isActive={source === 'area'}
                 onClick={() => setSource('area')}
-                tooltip="Area"
-                disabled={isRecording || isBusy}
+                tooltip={isWayland ? 'Area capture is unavailable on Wayland' : 'Area'}
+                disabled={isRecording || isBusy || isWayland}
               />
             </div>
 
@@ -462,33 +467,37 @@ export function RecorderPage() {
 
             {/* Device Selectors */}
             <div className="flex items-center gap-2" style={{ WebkitAppRegion: 'no-drag' }}>
-              <Select
-                value={selectedDisplayId}
-                onValueChange={setSelectedDisplayId}
-                disabled={source !== 'fullscreen' || isRecording || isBusy}
-              >
-                <SelectTrigger
-                  variant="minimal"
-                  className="w-auto min-w-[120px] max-w-[150px] h-9"
-                  aria-label="Select display"
+              {isWayland ? (
+                <span className="px-2 text-xs text-muted-foreground">Choose display when recording starts</span>
+              ) : (
+                <Select
+                  value={selectedDisplayId}
+                  onValueChange={setSelectedDisplayId}
+                  disabled={source !== 'fullscreen' || isRecording || isBusy}
                 >
-                  <SelectValue asChild>
-                    <div className="flex items-center gap-1.5 text-xs">
-                      <DeviceDesktop size={14} className="text-primary shrink-0" />
-                      <span className="truncate">
-                        {displays.find((d) => String(d.id) === selectedDisplayId)?.name || '...'}
-                      </span>
-                    </div>
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  {displays.map((d) => (
-                    <SelectItem key={d.id} value={String(d.id)}>
-                      {d.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                  <SelectTrigger
+                    variant="minimal"
+                    className="w-auto min-w-[120px] max-w-[150px] h-9"
+                    aria-label="Select display"
+                  >
+                    <SelectValue asChild>
+                      <div className="flex items-center gap-1.5 text-xs">
+                        <DeviceDesktop size={14} className="text-primary shrink-0" />
+                        <span className="truncate">
+                          {displays.find((d) => String(d.id) === selectedDisplayId)?.name || '...'}
+                        </span>
+                      </div>
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {displays.map((d) => (
+                      <SelectItem key={d.id} value={String(d.id)}>
+                        {d.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
 
               <Select
                 value={selectedWebcamId}
@@ -608,7 +617,11 @@ export function RecorderPage() {
               <>
                 <div className="flex items-center gap-1.5" style={{ WebkitAppRegion: 'no-drag' }}>
                   <Pointer size={14} className="text-muted-foreground/60" />
-                  <Select value={String(cursorScale)} onValueChange={handleCursorScaleChange} disabled={isRecording || isBusy}>
+                  <Select
+                    value={String(cursorScale)}
+                    onValueChange={handleCursorScaleChange}
+                    disabled={isRecording || isBusy}
+                  >
                     <SelectTrigger variant="minimal" className="w-[56px] h-9 text-xs" aria-label="Select cursor scale">
                       <SelectValue />
                     </SelectTrigger>

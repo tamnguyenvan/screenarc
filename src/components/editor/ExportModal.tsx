@@ -4,14 +4,14 @@ import { Button } from '../ui/button'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../ui/select'
 import { Upload, Loader2, CircleCheck, CircleX, Folder, Ban } from 'tabler-icons-react'
 import { Input } from '../ui/input'
-import { cn } from '../../lib/utils'
+import { buildExportTimeline, cn } from '../../lib/utils'
 import { useEditorStore } from '../../store/editorStore'
 import { formatTime } from '../../lib/utils'
 
 export type ExportSettings = {
   format: 'mp4' | 'gif'
-  resolution: '720p' | '1080p' | '2k'
-  fps: 30
+  resolution: '720p' | '1080p' | '2k' | '4k'
+  fps: 30 | 60
   quality: 'low' | 'medium' | 'high'
 }
 
@@ -53,24 +53,7 @@ const SettingsView = ({
   }))
 
   const estimatedDuration = useMemo(() => {
-    if (duration === 0) return 0
-
-    let finalDuration = duration
-
-    // Subtract cut regions
-    Object.values(cutRegions).forEach((region) => {
-      finalDuration -= region.duration
-    })
-
-    // Adjust for speed regions
-    Object.values(speedRegions).forEach((region) => {
-      // Subtract the original duration of the segment
-      finalDuration -= region.duration
-      // Add the new duration of the segment
-      finalDuration += region.duration / region.speed
-    })
-
-    return Math.max(0, finalDuration)
+    return buildExportTimeline(duration, cutRegions, speedRegions).duration
   }, [duration, cutRegions, speedRegions])
 
   const handleValueChange = (key: keyof ExportSettings, value: string) => {
@@ -145,6 +128,7 @@ const SettingsView = ({
                 <SelectItem value="720p">HD (720p)</SelectItem>
                 <SelectItem value="1080p">Full HD (1080p)</SelectItem>
                 <SelectItem value="2k">2K (1440p)</SelectItem>
+                <SelectItem value="4k">4K UHD (2160p)</SelectItem>
               </SelectContent>
             </Select>
           </SettingRow>
@@ -161,12 +145,16 @@ const SettingsView = ({
             </Select>
           </SettingRow>
           <SettingRow label="FPS">
-            <Select value={String(settings.fps)} disabled>
+            <Select
+              value={String(settings.fps)}
+              onValueChange={(value) => setSettings((prev) => ({ ...prev, fps: value === '60' ? 60 : 30 }))}
+            >
               <SelectTrigger>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="30">30 FPS</SelectItem>
+                <SelectItem value="60">60 FPS</SelectItem>
               </SelectContent>
             </Select>
           </SettingRow>
@@ -218,7 +206,9 @@ const ProgressView = ({ progress, onCancel }: { progress: number; onCancel: () =
         style={{ width: `${progress}%` }}
       />
     </div>
-    <p className="text-sm font-semibold text-primary mt-4 tabular-nums">{progress < 0.1 ? '< 1' : Math.round(progress)}%</p>
+    <p className="text-sm font-semibold text-primary mt-4 tabular-nums">
+      {progress < 0.1 ? '< 1' : Math.round(progress)}%
+    </p>
     <Button variant="secondary" onClick={onCancel} className="mt-8 w-full">
       Cancel
     </Button>

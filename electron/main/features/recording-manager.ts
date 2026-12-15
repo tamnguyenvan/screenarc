@@ -5,9 +5,20 @@ import log from 'electron-log/main'
 import { spawn } from 'node:child_process'
 import path from 'node:path'
 import fsPromises from 'node:fs/promises'
-import { app, Menu, Tray, nativeImage, screen, ipcMain, dialog, systemPreferences, desktopCapturer, shell } from 'electron'
+import {
+  app,
+  Menu,
+  Tray,
+  nativeImage,
+  screen,
+  ipcMain,
+  dialog,
+  systemPreferences,
+  desktopCapturer,
+  shell,
+} from 'electron'
 import { appState } from '../state'
-import { getFFmpegPath, ensureDirectoryExists } from '../lib/utils'
+import { getFFmpegPath, ensureDirectoryExists, isWaylandSession } from '../lib/utils'
 import { VITE_PUBLIC } from '../lib/constants'
 import { createMouseTracker } from './mouse-tracker'
 import { getCursorScale, restoreOriginalCursorScale, resetCursorScale } from './cursor-manager'
@@ -27,18 +38,14 @@ const SCREEN_CAPTURE_STOP_TIMEOUT_MS = 5000
 // live outside appState because they're helpers, not session data.
 const systemAudioWriter = new SystemAudioWriter()
 const screenVideoWriter = new ScreenVideoWriter()
-let pendingSystemAudioStop:
-  | {
-      promise: Promise<void>
-      resolve: () => void
-    }
-  | null = null
-let pendingScreenCaptureStop:
-  | {
-      promise: Promise<void>
-      resolve: () => void
-    }
-  | null = null
+let pendingSystemAudioStop: {
+  promise: Promise<void>
+  resolve: () => void
+} | null = null
+let pendingScreenCaptureStop: {
+  promise: Promise<void>
+  resolve: () => void
+} | null = null
 
 export function getSystemAudioWriter(): SystemAudioWriter {
   return systemAudioWriter
@@ -236,16 +243,11 @@ async function startActualRecording(
   // audio) directly into one .webm file. On other platforms FFmpeg captures
   // the screen as before, and the renderer only delivers a separate
   // system-audio webm when the user enabled it.
-  const screenWebmPath = useRendererScreenCapture
-    ? path.join(recordingDir, `${baseName}-screen.webm`)
-    : undefined
+  const screenWebmPath = useRendererScreenCapture ? path.join(recordingDir, `${baseName}-screen.webm`) : undefined
   const webmHasSystemAudio = useRendererScreenCapture && hasSystemAudio
   const systemAudioPath =
-    !useRendererScreenCapture && hasSystemAudio
-      ? path.join(recordingDir, `${baseName}-system.webm`)
-      : undefined
-  const micAudioPath =
-    useRendererScreenCapture && hasMic ? path.join(recordingDir, `${baseName}-mic.m4a`) : undefined
+    !useRendererScreenCapture && hasSystemAudio ? path.join(recordingDir, `${baseName}-system.webm`) : undefined
+  const micAudioPath = useRendererScreenCapture && hasMic ? path.join(recordingDir, `${baseName}-mic.m4a`) : undefined
 
   log.info('[RecordingManager] Resolved file paths for session:', {
     baseName,
@@ -330,6 +332,23 @@ async function startActualRecording(
       : buildFfmpegArgs(inputArgs, hasWebcam, hasMic, screenVideoPath, webcamVideoPath)
     log.info(`[FFMPEG] Starting FFmpeg with args: ${finalArgs.join(' ')}`)
     appState.ffmpegProcess = spawn(FFMPEG_PATH, finalArgs)
+
+    const ffmpeg = appState.ffmpegProcess
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ffmpeg.once('spawn', resolve)
+        ffmpeg.once('error', reject)
+      })
+    } catch (error) {
+      log.error('[FFmpeg] Could not start recorder:', error)
+      await cleanupAndDiscard()
+      appState.recorderWin?.show()
+      dialog.showErrorBox(
+        'Recording Failed',
+        'ScreenArc could not start FFmpeg. Check that FFmpeg is installed and executable.',
+      )
+      return { canceled: true }
+    }
 
     // Monitor FFmpeg's stderr for progress, errors, and sync timing
     appState.ffmpegProcess.stderr.on('data', (data: any) => {
@@ -439,6 +458,9 @@ function createTray() {
  */
 export async function startRecording(options: any) {
   const { source, displayId, mic, webcam, systemAudio } = options
+  const wayland = isWaylandSession()
+  const useRendererScreenCapture = process.platform === 'darwin' || wayland
+  if (wayland && source !== 'fullscreen') return { canceled: true }
   log.info('[RecordingManager] Received start recording request with options:', options)
 
   // System audio is currently only supported on macOS (uses ScreenCaptureKit /
@@ -496,7 +518,9 @@ export async function startRecording(options: any) {
     // CoreAudio Tap permission (macOS 14.4+) is a separate prompt from Screen
     // Recording — it requires NSAudioCaptureUsageDescription in Info.plist.
     if (wantsSystemAudio) {
-      log.info('[RecordingManager] System audio capture requested — Chromium will prompt for permission on first getDisplayMedia.')
+      log.info(
+        '[RecordingManager] System audio capture requested — Chromium will prompt for permission on first getDisplayMedia.',
+      )
     }
   }
 
@@ -548,6 +572,7 @@ export async function startRecording(options: any) {
     recordingGeometry = { x, y, width: safeWidth, height: safeHeight }
     switch (process.platform) {
       case 'linux':
+        if (wayland) break
         baseFfmpegArgs.push(
           '-f',
           'x11grab',
@@ -643,7 +668,6 @@ export async function startRecording(options: any) {
   if (process.platform === 'linux') {
     appState.originalCursorScale = await getCursorScale()
   }
-  const useRendererScreenCapture = process.platform === 'darwin'
   log.info('[RecordingManager] Starting actual recording with args:', baseFfmpegArgs, {
     hasWebcam: !!webcam,
     hasMic: !!mic,
@@ -874,10 +898,7 @@ async function muxMacScreenWebm(session: RecordingSession): Promise<void> {
   try {
     webmStat = await fsPromises.stat(session.screenWebmPath)
   } catch (err) {
-    log.error(
-      '[MacMux] Screen webm missing — renderer never produced output. Cannot proceed.',
-      err,
-    )
+    log.error('[MacMux] Screen webm missing — renderer never produced output. Cannot proceed.', err)
     throw new Error('Screen recording produced no output (renderer did not write any chunks).')
   }
   if (webmStat.size === 0) {
@@ -1116,7 +1137,8 @@ export async function cleanupOrphanedRecordings() {
 
   try {
     const allFiles = await fsPromises.readdir(recordingDir)
-    const filePattern = /^ScreenArc-recording-\d+(-screen\.mp4|-screen\.muxed\.mp4|-screen\.webm|-webcam\.mp4|-system\.webm|-mic\.m4a|\.json)$/
+    const filePattern =
+      /^ScreenArc-recording-\d+(-screen\.mp4|-screen\.muxed\.mp4|-screen\.webm|-webcam\.mp4|-system\.webm|-mic\.m4a|\.json)$/
     const filesToDelete = allFiles
       .filter((file) => filePattern.test(file))
       .map((file) => path.join(recordingDir, file))
